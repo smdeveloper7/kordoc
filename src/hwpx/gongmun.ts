@@ -12,7 +12,9 @@
 // ─── 옵션 타입 ──────────────────────────────────────
 
 export type GongmunPreset = "official" | "report" | "plan" | "notice" | "minutes"
-export type GongmunNumbering = "standard" | "report"
+// "preserve" = 원본 부호(□ ㅇ ○ - …)를 그대로 두고 들여쓰기만 부여 (IR 재생성 A안).
+// 마크다운 리스트가 아니라 문단 텍스트의 선두 부호 글자에서 깊이를 역산한다.
+export type GongmunNumbering = "standard" | "report" | "preserve"
 export type GongmunFont = "myeongjo" | "gothic"
 
 /** 프리셋 입력값 — 영문 키 또는 한글 별칭(기안문·보고서·계획서·통지·회의록 등) */
@@ -145,6 +147,40 @@ export function standardMarker(depth: number, n: number): string {
 /** 'report' 모드 마커(불릿, 순번 무관) */
 export function reportMarker(depth: number): string {
   return REPORT_BULLETS[Math.min(depth, REPORT_BULLETS.length - 1)]
+}
+
+// ─── 'preserve' 모드 — 원본 부호 글자 → 들여쓰기 깊이 ─
+// 의정지원 답변서 전수조사(예시1~10)로 확정한 부호 체계.
+// 부호는 텍스트에 그대로 두고, 이 매핑으로 paraPr 들여쓰기 단계만 결정한다.
+
+/** 계층 부호 → depth (0=대 … 3=세) */
+export const BULLET_HIERARCHY: Record<string, number> = {
+  "□": 0, "■": 0,
+  "ㅇ": 1, "○": 1, "◦": 1, "❍": 1, // ㅇ=한글이응(원본 다수), ○=원, ◦=흰불릿
+  "․": 2, // ․ one-dot leader
+  "ㆍ": 3, "·": 3, "∙": 3,
+}
+
+/** 참고/각주 마커 — 계층 밖. 직전 계층 부호의 깊이를 승계한다. */
+export const NOTE_MARKERS = ["※", "☞"]
+
+/**
+ * 문단 선두 부호로 들여쓰기 깊이를 역산. 부호가 아니면 null.
+ * - 계층 부호(□ ㅇ ○ - …) → { depth, isNote:false }
+ * - 참고/각주(※ * ☞) → { depth:0, isNote:true } (호출측이 직전 깊이로 승계)
+ * - '(' 시작(담당자 줄), 일반 문장 → null
+ */
+export function bulletDepth(text: string): { depth: number; isNote: boolean } | null {
+  const t = text.trimStart()
+  if (!t) return null
+  const first = t[0]
+  if (NOTE_MARKERS.includes(first)) return { depth: 0, isNote: true }
+  // '*'는 뒤 공백이 있을 때만 각주(강조 ** 오인 방지)
+  if (first === "*") return /^\*\s/.test(t) ? { depth: 0, isNote: true } : null
+  // '-'(ASCII)는 뒤 공백 필수(하이픈/음수 오인 방지) → depth 2(소)
+  if (first === "-") return /^-\s/.test(t) ? { depth: 2, isNote: false } : null
+  const d = BULLET_HIERARCHY[first]
+  return d === undefined ? null : { depth: d, isNote: false }
 }
 
 // ─── 단계별 들여쓰기(left/내어쓰기 indent) 계산 ──────

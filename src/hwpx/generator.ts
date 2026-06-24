@@ -7,6 +7,7 @@
  */
 
 import JSZip from "jszip"
+import type { IRBlock, IRTable } from "../types.js"
 import {
   type GongmunOptions,
   type ResolvedGongmun,
@@ -115,6 +116,32 @@ export async function markdownToHwpx(
   const blocks = parseMarkdownToBlocks(markdown)
   const sectionXml = blocksToSectionXml(blocks, theme, gongmun)
 
+  return await assembleHwpx(sectionXml, theme, gongmun, buildPrvText(blocks))
+}
+
+/**
+ * IRBlock[]을 직접 HWPX (ArrayBuffer)로 변환.
+ *
+ * markdownToHwpx와 달리 마크다운(GFM)을 거치지 않아 표의 colSpan/rowSpan(병합셀)을
+ * <hp:cellSpan>으로 그대로 보존한다. parse() 결과의 result.blocks를 바로 넘기면 된다.
+ */
+export async function blocksToHwpx(
+  blocks: IRBlock[],
+  options?: MarkdownToHwpxOptions,
+): Promise<ArrayBuffer> {
+  const theme = resolveTheme(options?.theme)
+  const gongmun = options?.gongmun ? resolveGongmun(options.gongmun) : null
+  const sectionXml = irBlocksToSectionXml(blocks, theme, gongmun)
+  return await assembleHwpx(sectionXml, theme, gongmun, buildPrvTextIR(blocks))
+}
+
+/** HWPX ZIP 패키징 — markdownToHwpx / blocksToHwpx 공용 */
+async function assembleHwpx(
+  sectionXml: string,
+  theme: ResolvedTheme,
+  gongmun: ResolvedGongmun | null,
+  prvText: string,
+): Promise<ArrayBuffer> {
   const zip = new JSZip()
   zip.file("mimetype", "application/hwp+zip", { compression: "STORE" })
   zip.file("META-INF/container.xml", generateContainerXml())
@@ -122,9 +149,24 @@ export async function markdownToHwpx(
   zip.file("Contents/header.xml", generateHeaderXml(theme, gongmun))
   zip.file("Contents/section0.xml", sectionXml)
   // Preview/ — 한글 프로그램의 일부 버전(특히 macOS)이 존재 여부를 확인함
-  zip.file("Preview/PrvText.txt", buildPrvText(blocks))
-
+  zip.file("Preview/PrvText.txt", prvText)
   return await zip.generateAsync({ type: "arraybuffer" })
+}
+
+/** Preview/PrvText.txt — IRBlock[] 앞부분 텍스트 스냅샷 (최대 1KB) */
+function buildPrvTextIR(blocks: IRBlock[]): string {
+  const lines: string[] = []
+  let bytes = 0
+  for (const b of blocks) {
+    const text =
+      b.text ||
+      (b.table ? b.table.cells.map(r => r.map(c => c.text).join(" ")).join("\n") : "")
+    if (!text) continue
+    lines.push(text)
+    bytes += text.length * 3
+    if (bytes > 1024) break
+  }
+  return lines.join("\n").slice(0, 1024)
 }
 
 /** Preview/PrvText.txt — 문서 앞부분 텍스트 스냅샷 (최대 1KB) */
@@ -529,26 +571,15 @@ function generateHeaderXml(theme: ResolvedTheme, gongmun: ResolvedGongmun | null
         </hh:font>
       </hh:fontface>
     </hh:fontfaces>
-    <hh:borderFills itemCnt="2">
-      <hh:borderFill id="0" threeD="0" shadow="0" centerLine="0" breakCellSeparateLine="0">
+    <hh:borderFills itemCnt="1">
+      <hh:borderFill id="1" threeD="0" shadow="0" centerLine="NONE" breakCellSeparateLine="0">
         <hh:slash type="NONE" Crooked="0" isCounter="0"/>
         <hh:backSlash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:leftBorder type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:rightBorder type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:topBorder type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:bottomBorder type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:diagonal type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:fillInfo/>
-      </hh:borderFill>
-      <hh:borderFill id="1" threeD="0" shadow="0" centerLine="0" breakCellSeparateLine="0">
-        <hh:slash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:backSlash type="NONE" Crooked="0" isCounter="0"/>
-        <hh:leftBorder type="SOLID" width="0.12 mm" color="#000000"/>
-        <hh:rightBorder type="SOLID" width="0.12 mm" color="#000000"/>
-        <hh:topBorder type="SOLID" width="0.12 mm" color="#000000"/>
-        <hh:bottomBorder type="SOLID" width="0.12 mm" color="#000000"/>
-        <hh:diagonal type="NONE" width="0.1 mm" color="#000000"/>
-        <hh:fillInfo/>
+        <hh:leftBorder type="SOLID" width="0.4 mm" color="#000000"/>
+        <hh:rightBorder type="SOLID" width="0.4 mm" color="#000000"/>
+        <hh:topBorder type="SOLID" width="0.4 mm" color="#000000"/>
+        <hh:bottomBorder type="SOLID" width="0.4 mm" color="#000000"/>
+        <hh:diagonal type="SOLID" width="0.1 mm" color="#000000"/>
       </hh:borderFill>
     </hh:borderFills>
     ${charPropsXml}
@@ -628,8 +659,12 @@ function generateTable(rows: string[][], theme: ResolvedTheme): string {
     const isHeaderRow = rowIdx === 0
     const headerCharPr = isHeaderRow && useHeaderStyle ? CHAR_TABLE_HEADER : CHAR_NORMAL
     const tdElements = cells.map((cell, colIdx) => {
-      const runs = generateRuns(cell, headerCharPr)
-      const p = `<hp:p paraPrIDRef="0" styleIDRef="0">${runs}</hp:p>`
+      // 셀 안 <br>(<br>, <br/>, <br />) → 같은 셀 subList 내 여러 문단으로.
+      // 내부 칸선 없이 한 칸의 외곽 테두리만 유지한 채 줄바꿈을 표현한다.
+      const cellLines = cell.split(/<br\s*\/?>/i)
+      const p = cellLines
+        .map((line: string) => `<hp:p paraPrIDRef="0" styleIDRef="0">${generateRuns(line, headerCharPr)}</hp:p>`)
+        .join("")
       // <hp:tc> 필수 속성 + subList + cellAddr + cellSpan + cellSz + cellMargin
       return `<hp:tc name="" header="${isHeaderRow ? 1 : 0}" hasMargin="0" protect="0" editable="1" dirty="0" borderFillIDRef="1">`
         + `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${p}</hp:subList>`
@@ -649,7 +684,7 @@ function generateTable(rows: string[][], theme: ResolvedTheme): string {
     + `<hp:inMargin left="510" right="510" top="141" bottom="141"/>`
     + trElements
 
-  const tbl = `<hp:tbl id="${tblId}" zOrder="0" numberingType="TABLE" pageBreak="CELL" repeatHeader="0" rowCnt="${rowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="1" noShading="0">${tblInner}</hp:tbl>`
+  const tbl = `<hp:tbl id="${tblId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="${rowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="1" noAdjust="0">${tblInner}</hp:tbl>`
 
   // 테이블은 paragraph 안의 run → 가 아니라 별도 p로 감쌈 (block-level inline-anchored)
   return `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${tbl}</hp:run></hp:p>`
@@ -806,6 +841,135 @@ function blocksToSectionXml(blocks: MdBlock[], theme: ResolvedTheme, gongmun: Re
   if (paraXmls.length === 0) {
     paraXmls.push(`<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${generateSecPr(gongmun)}<hp:t></hp:t></hp:run></hp:p>`)
   }
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
+<hs:sec xmlns:hs="${NS_SECTION}" xmlns:hp="${NS_PARA}">
+  ${paraXmls.join("\n  ")}
+</hs:sec>`
+}
+
+// ─── IRBlock[] → 섹션 XML (병합셀 보존) ───────────────
+
+/** IRTable을 colSpan/rowSpan 보존하여 HWPX 표 XML로 생성 */
+function generateTableFromIR(table: IRTable, theme: ResolvedTheme): string {
+  const rowCnt = Math.max(table.rows, table.cells.length, 1)
+  const colCnt = Math.max(table.cols, 1)
+  const cellW = Math.floor(44000 / colCnt)
+  const cellH = 1500
+  const tblW = cellW * colCnt
+  const tblH = cellH * rowCnt
+  const tblId = nextTableId()
+  const useHeaderStyle = theme.tableHeader !== theme.body || theme.tableHeaderBold
+
+  // 병합 커버리지 그리드 — 앵커 셀의 span에 가려지는 위치는 <hp:tc>를 내지 않는다
+  const covered: boolean[][] = Array.from({ length: rowCnt }, () => new Array(colCnt).fill(false))
+  const trElements: string[] = []
+  for (let r = 0; r < rowCnt; r++) {
+    const row = table.cells[r] || []
+    const isHeaderRow = r === 0 && table.hasHeader
+    const headerCharPr = isHeaderRow && useHeaderStyle ? CHAR_TABLE_HEADER : CHAR_NORMAL
+    const tdElements: string[] = []
+    for (let c = 0; c < colCnt; c++) {
+      if (covered[r][c]) continue
+      const cell = row[c] || { text: "", colSpan: 1, rowSpan: 1 }
+      const colSpan = Math.max(1, cell.colSpan || 1)
+      const rowSpan = Math.max(1, cell.rowSpan || 1)
+      // span 영역을 covered로 표시 (앵커 자신 제외)
+      for (let dr = 0; dr < rowSpan; dr++) {
+        for (let dc = 0; dc < colSpan; dc++) {
+          if (dr === 0 && dc === 0) continue
+          if (r + dr < rowCnt && c + dc < colCnt) covered[r + dr][c + dc] = true
+        }
+      }
+      // 셀 안 줄바꿈(\n)은 같은 셀 subList 내 여러 문단으로
+      const paras = (cell.text || "")
+        .split("\n")
+        .map((line: string) => `<hp:p paraPrIDRef="0" styleIDRef="0">${generateRuns(line, headerCharPr)}</hp:p>`)
+        .join("")
+      tdElements.push(
+        `<hp:tc name="" header="${isHeaderRow ? 1 : 0}" hasMargin="0" protect="0" editable="1" dirty="0" borderFillIDRef="1">`
+        + `<hp:subList id="" textDirection="HORIZONTAL" lineWrap="BREAK" vertAlign="TOP" linkListIDRef="0" linkListNextIDRef="0" textWidth="0" textHeight="0" hasTextRef="0" hasNumRef="0">${paras}</hp:subList>`
+        + `<hp:cellAddr colAddr="${c}" rowAddr="${r}"/>`
+        + `<hp:cellSpan colSpan="${colSpan}" rowSpan="${rowSpan}"/>`
+        + `<hp:cellSz width="${cellW * colSpan}" height="${cellH * rowSpan}"/>`
+        + `<hp:cellMargin left="141" right="141" top="141" bottom="141"/>`
+        + `</hp:tc>`
+      )
+    }
+    trElements.push(`<hp:tr>${tdElements.join("")}</hp:tr>`)
+  }
+
+  const tblInner = `<hp:sz width="${tblW}" widthRelTo="ABSOLUTE" height="${tblH}" heightRelTo="ABSOLUTE" protect="0"/>`
+    + `<hp:pos treatAsChar="1" affectLSpacing="0" flowWithText="0" allowOverlap="0" holdAnchorAndSO="0" vertRelTo="PARA" horzRelTo="PARA" vertAlign="TOP" horzAlign="LEFT" vertOffset="0" horzOffset="0"/>`
+    + `<hp:outMargin left="0" right="0" top="0" bottom="0"/>`
+    + `<hp:inMargin left="510" right="510" top="141" bottom="141"/>`
+    + trElements.join("")
+
+  const tbl = `<hp:tbl id="${tblId}" zOrder="0" numberingType="TABLE" textWrap="TOP_AND_BOTTOM" textFlow="BOTH_SIDES" lock="0" dropcapstyle="None" pageBreak="CELL" repeatHeader="0" rowCnt="${rowCnt}" colCnt="${colCnt}" cellSpacing="0" borderFillIDRef="1" noAdjust="0">${tblInner}</hp:tbl>`
+  // 테이블은 별도 p로 감쌈 (block-level inline-anchored)
+  return `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${tbl}</hp:run></hp:p>`
+}
+
+/** IRBlock[] → 섹션 XML. 마크다운을 거치지 않아 표 병합셀이 보존된다. */
+function irBlocksToSectionXml(
+  blocks: IRBlock[],
+  theme: ResolvedTheme,
+  gongmun: ResolvedGongmun | null,
+): string {
+  const paraXmls: string[] = []
+  let isFirst = true
+  const secPrEmptyPara =
+    `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${generateSecPr(gongmun)}<hp:t></hp:t></hp:run></hp:p>`
+
+  const pushList = (items: IRBlock[], depth: number) => {
+    for (const it of items) {
+      const marker = it.listType === "ordered" ? "1. " : "· "
+      paraXmls.push(generateParagraph("  ".repeat(depth) + marker + (it.text || ""), PARA_LIST))
+      if (it.children && it.children.length) pushList(it.children, depth + 1)
+    }
+  }
+
+  for (const block of blocks) {
+    let xml = ""
+    switch (block.type) {
+      case "heading":
+        xml = generateParagraph(block.text || "", headingParaPrId(block.level || 1), headingCharPrId(block.level || 1))
+        break
+      case "table":
+        if (block.table) {
+          if (isFirst) { paraXmls.push(secPrEmptyPara); isFirst = false }
+          xml = generateTableFromIR(block.table, theme)
+        }
+        break
+      case "separator":
+        xml = `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0"><hp:t>────────────────────────────────────────</hp:t></hp:run></hp:p>`
+        break
+      case "list":
+        if (block.children && block.children.length) {
+          if (isFirst) { paraXmls.push(secPrEmptyPara); isFirst = false }
+          pushList(block.children, 0)
+        }
+        continue
+      case "image":
+        // 이미지 바이너리 임베드는 미지원 — 텍스트(캡션 등)가 있으면 단락으로
+        if (block.text) { xml = generateParagraph(block.text) } else { continue }
+        break
+      case "paragraph":
+      default:
+        xml = generateParagraph(block.text || "")
+        break
+    }
+
+    if (!xml) continue
+    // 첫 단락에 secPr 주입 (표/리스트는 위에서 이미 처리)
+    if (isFirst && block.type !== "table") {
+      xml = xml.replace(/<hp:run charPrIDRef="(\d+)">/, `<hp:run charPrIDRef="$1">${generateSecPr(gongmun)}`)
+      isFirst = false
+    }
+    paraXmls.push(xml)
+  }
+
+  if (paraXmls.length === 0) paraXmls.push(secPrEmptyPara)
 
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
 <hs:sec xmlns:hs="${NS_SECTION}" xmlns:hp="${NS_PARA}">

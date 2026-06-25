@@ -3,7 +3,7 @@
 import { readFileSync, writeFileSync, mkdirSync, statSync } from "fs"
 import { basename, dirname, resolve, extname } from "path"
 import { Command } from "commander"
-import { parse, detectFormat, detectZipFormat, fillFormFields, extractFormFields, blocksToMarkdown, markdownToHwpx, fillHwpx, PRESET_ALIAS } from "./index.js"
+import { parse, detectFormat, detectZipFormat, fillFormFields, extractFormFields, blocksToMarkdown, markdownToHwpx, blocksToHwpx, fillHwpx, PRESET_ALIAS } from "./index.js"
 import type { ParseOptions } from "./types.js"
 import { VERSION, toArrayBuffer, sanitizeError } from "./utils.js"
 
@@ -390,6 +390,63 @@ program
       if (!silent) {
         const mode = gongmun ? `공문서:${gongmun.preset}` : "범용"
         process.stderr.write(`[kordoc] HWPX 생성 (${mode}) → ${outPath}\n`)
+      }
+    } catch (err) {
+      process.stderr.write(`[kordoc] 오류: ${sanitizeError(err)}\n`)
+      process.exit(1)
+    }
+  })
+
+program
+  .command("regen <file>")
+  .description("IR 재생성 — 원본(HWP/HWPX/PDF/DOCX…)을 파싱해 HWPX로 다시 생성. 원본 부호(□ ㅇ ○) 유지+들여쓰기, 폰트크기·굵게 보존, 표 12pt 고정 (kordoc regen 원본.hwp -o 결과.hwpx)")
+  .option("-o, --output <path>", "출력 HWPX 경로 (기본: <입력>.regen.hwpx)")
+  .option("--preset <name>", "공문서 프리셋: 기안문·보고서·계획서·통지·회의록", "보고서")
+  .option("--numbering <mode>", "부호 처리: preserve(원본유지) · report(□○-) · standard(1.가.)", "preserve")
+  .option("--silent", "진행 메시지 숨기기")
+  .action(async (file: string, opts) => {
+    try {
+      const rootOpts = program.opts()
+      const output: string | undefined = opts.output ?? rootOpts.output
+      const silent: boolean = opts.silent ?? rootOpts.silent
+
+      const absPath = resolve(file)
+      const fileSize = statSync(absPath).size
+      if (fileSize > 500 * 1024 * 1024) {
+        process.stderr.write(`[kordoc] 파일이 너무 큽니다 (${(fileSize / 1024 / 1024).toFixed(1)}MB)\n`)
+        process.exit(1)
+      }
+
+      const buffer = readFileSync(absPath)
+      const arrayBuffer = toArrayBuffer(buffer)
+      const result = await parse(arrayBuffer)
+      if (!result.success) {
+        process.stderr.write(`[kordoc] 파싱 실패: ${result.error}\n`)
+        process.exit(1)
+      }
+
+      const preset = PRESET_ALIAS[String(opts.preset).trim()]
+      if (!preset) {
+        process.stderr.write(`[kordoc] 알 수 없는 프리셋: ${opts.preset} (기안문/보고서/계획서/통지/회의록)\n`)
+        process.exit(1)
+      }
+      const numbering = opts.numbering as string
+      if (!["preserve", "report", "standard"].includes(numbering)) {
+        process.stderr.write(`[kordoc] --numbering 은 preserve / report / standard\n`)
+        process.exit(1)
+      }
+
+      const out = await blocksToHwpx(result.blocks, {
+        gongmun: { preset, numbering: numbering as "preserve" | "report" | "standard" },
+      })
+
+      const outPath = resolve(output ?? file.replace(/\.[^.]+$/, "") + ".regen.hwpx")
+      mkdirSync(dirname(outPath), { recursive: true })
+      writeFileSync(outPath, Buffer.from(out))
+
+      if (!silent) {
+        const tables = result.blocks.filter((b) => b.type === "table").length
+        process.stderr.write(`[kordoc] IR 재생성 (${preset}/${numbering}, ${result.blocks.length}블록·표 ${tables}개) → ${outPath}\n`)
       }
     } catch (err) {
       process.stderr.write(`[kordoc] 오류: ${sanitizeError(err)}\n`)

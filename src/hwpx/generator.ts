@@ -7,7 +7,7 @@
  */
 
 import JSZip from "jszip"
-import type { IRBlock, IRTable } from "../types.js"
+import type { IRBlock, IRTable, InlineStyle } from "../types.js"
 import {
   type GongmunOptions,
   type ResolvedGongmun,
@@ -16,6 +16,7 @@ import {
   computeSuppression,
   levelIndent,
   mmToHwpunit,
+  bulletDepth,
 } from "./gongmun.js"
 
 const NS_SECTION = "http://www.hancom.co.kr/hwpml/2011/section"
@@ -41,6 +42,13 @@ const CHAR_H3 = 7
 const CHAR_H4 = 8
 const CHAR_TABLE_HEADER = 9
 const CHAR_QUOTE = 10
+// 표 셀 전용 — 크기 12pt 고정 (body 폰트크기와 무관). 헤더 셀은 굵게.
+const CHAR_TABLE_BODY = 11
+const CHAR_TABLE_HEAD12 = 12
+const TABLE_FONT_HEIGHT = 1200 // 12pt × 100
+// 동적 charPr(IR block.style의 fontSize/bold 조합)는 고정 charPr 바로 뒤 id부터 발급.
+// 한컴이 charPr를 위치(순서)로 인덱싱하므로 id가 연속이어야 charPrIDRef가 깨지지 않는다.
+const CHAR_DYN_BASE = CHAR_TABLE_HEAD12 + 1
 
 const PARA_NORMAL = 0
 const PARA_H1 = 1
@@ -131,8 +139,10 @@ export async function blocksToHwpx(
 ): Promise<ArrayBuffer> {
   const theme = resolveTheme(options?.theme)
   const gongmun = options?.gongmun ? resolveGongmun(options.gongmun) : null
-  const sectionXml = irBlocksToSectionXml(blocks, theme, gongmun)
-  return await assembleHwpx(sectionXml, theme, gongmun, buildPrvTextIR(blocks))
+  // IR block.style의 fontSize/bold를 보존하기 위한 동적 charPr 레지스트리
+  const styleReg = collectStyleCharPrs(blocks, theme)
+  const sectionXml = irBlocksToSectionXml(blocks, theme, gongmun, styleReg)
+  return await assembleHwpx(sectionXml, theme, gongmun, buildPrvTextIR(blocks), styleReg.defs)
 }
 
 /** HWPX ZIP 패키징 — markdownToHwpx / blocksToHwpx 공용 */
@@ -141,12 +151,13 @@ async function assembleHwpx(
   theme: ResolvedTheme,
   gongmun: ResolvedGongmun | null,
   prvText: string,
+  extraCharPrs: string[] = [],
 ): Promise<ArrayBuffer> {
   const zip = new JSZip()
   zip.file("mimetype", "application/hwp+zip", { compression: "STORE" })
   zip.file("META-INF/container.xml", generateContainerXml())
   zip.file("Contents/content.hpf", generateManifest())
-  zip.file("Contents/header.xml", generateHeaderXml(theme, gongmun))
+  zip.file("Contents/header.xml", generateHeaderXml(theme, gongmun, extraCharPrs))
   zip.file("Contents/section0.xml", sectionXml)
   // Preview/ — 한글 프로그램의 일부 버전(특히 macOS)이 존재 여부를 확인함
   zip.file("Preview/PrvText.txt", prvText)
@@ -425,6 +436,45 @@ function charPr(
       </hh:charPr>`
 }
 
+// ─── IR block.style → 동적 charPr 레지스트리 ─────────
+// 파서가 추출한 문단 단위 폰트크기/굵게(block.style)를 보존하기 위해, 문서에
+// 등장하는 distinct {fontSize, bold, italic} 조합마다 charPr를 발급한다.
+// height = fontSize × 10 (style.fontSize는 0.1pt 단위, charPr height는 pt×100).
+
+interface StyleCharPrs {
+  /** 헤더에 추가할 charPr XML 조각들 */
+  defs: string[]
+  /** block.style → 발급된 charPr id (fontSize 없으면 undefined → 기존 로직 사용) */
+  idFor(style: InlineStyle | undefined): number | undefined
+}
+
+function collectStyleCharPrs(blocks: IRBlock[], theme: ResolvedTheme): StyleCharPrs {
+  const map = new Map<string, number>()
+  const defs: string[] = []
+  let nextId = CHAR_DYN_BASE
+  const keyOf = (s: InlineStyle) => `${s.fontSize}|${s.bold ? 1 : 0}|${s.italic ? 1 : 0}`
+  const register = (s?: InlineStyle) => {
+    if (!s || !s.fontSize) return // fontSize 없으면 동적 charPr 불필요(bold만이면 CHAR_BOLD)
+    const k = keyOf(s)
+    if (!map.has(k)) {
+      const id = nextId++
+      map.set(k, id)
+      defs.push(charPr(id, Math.round(s.fontSize * 10), !!s.bold, !!s.italic, 0, theme.body))
+    }
+  }
+  const walk = (bs: IRBlock[]) => {
+    for (const b of bs) {
+      if (b.type === "paragraph" || b.type === "heading") register(b.style)
+      if (b.children && b.children.length) walk(b.children)
+    }
+  }
+  walk(blocks)
+  return {
+    defs,
+    idFor: (s) => (s && s.fontSize ? map.get(keyOf(s)) : undefined),
+  }
+}
+
 // ─── paraPr 생성 헬퍼 ───────────────────────────────
 
 function paraPr(id: number, opts: { align?: string; spaceBefore?: number; spaceAfter?: number; lineSpacing?: number; indent?: number; left?: number } = {}): string {
@@ -448,8 +498,9 @@ const GONGMUN_LIST_LEVELS = 8
 // 본문 크기 가운데정렬 단락(발신명의 등) — 항목단계 paraPr 다음 id
 const GONGMUN_CENTER = GONGMUN_LIST_BASE + GONGMUN_LIST_LEVELS
 
-/** charProperties 블록 생성 — 공문서 모드면 본문/제목 height를 표준값으로 */
-function buildCharProperties(theme: ResolvedTheme, gongmun: ResolvedGongmun | null): string {
+/** charProperties 블록 생성 — 공문서 모드면 본문/제목 height를 표준값으로.
+ *  extraCharPrs: IR block.style에서 수집한 동적 charPr(폰트크기/굵게 보존용) */
+function buildCharProperties(theme: ResolvedTheme, gongmun: ResolvedGongmun | null, extraCharPrs: string[] = []): string {
   // 비공문서(기존 동작): 본문 10pt
   let body = 1000, code = 900, h1 = 1800, h2 = 1400, h3 = 1200, h4 = 1100
   if (gongmun) {
@@ -472,6 +523,10 @@ function buildCharProperties(theme: ResolvedTheme, gongmun: ResolvedGongmun | nu
     charPr(8, h4, true, false, 1, theme.h4),
     charPr(CHAR_TABLE_HEADER, body, theme.tableHeaderBold, false, 0, theme.tableHeader),
     charPr(CHAR_QUOTE, body, false, true, 0, theme.quote),
+    // 표 셀 12pt 고정 (본문/헤더)
+    charPr(CHAR_TABLE_BODY, TABLE_FONT_HEIGHT, false, false, 0, theme.body),
+    charPr(CHAR_TABLE_HEAD12, TABLE_FONT_HEIGHT, true, false, 0, theme.tableHeader),
+    ...extraCharPrs,
   ]
   return `<hh:charProperties itemCnt="${rows.length}">\n${rows.join("\n")}\n    </hh:charProperties>`
 }
@@ -513,10 +568,10 @@ function buildParaProperties(gongmun: ResolvedGongmun | null): string {
   return `<hh:paraProperties itemCnt="${base.length}">\n${base.join("\n")}\n    </hh:paraProperties>`
 }
 
-function generateHeaderXml(theme: ResolvedTheme, gongmun: ResolvedGongmun | null): string {
+function generateHeaderXml(theme: ResolvedTheme, gongmun: ResolvedGongmun | null, extraCharPrs: string[] = []): string {
   // 본문 한글 글꼴 (공문서 gothic 프리셋이면 맑은 고딕)
   const bodyFace = gongmun?.bodyFont === "gothic" ? "맑은 고딕" : "함초롬바탕"
-  const charPropsXml = buildCharProperties(theme, gongmun)
+  const charPropsXml = buildCharProperties(theme, gongmun, extraCharPrs)
   const paraPropsXml = buildParaProperties(gongmun)
   return `<?xml version="1.0" encoding="UTF-8" standalone="yes" ?>
 <hh:head xmlns:hh="${NS_HEAD}" xmlns:hp="${NS_PARA}" xmlns:hc="${NS_CORE}" version="1.4" secCnt="1">
@@ -867,7 +922,8 @@ function generateTableFromIR(table: IRTable, theme: ResolvedTheme): string {
   for (let r = 0; r < rowCnt; r++) {
     const row = table.cells[r] || []
     const isHeaderRow = r === 0 && table.hasHeader
-    const headerCharPr = isHeaderRow && useHeaderStyle ? CHAR_TABLE_HEADER : CHAR_NORMAL
+    // 표 셀은 12pt 고정 — 헤더행은 12pt 굵게, 그 외 12pt 보통
+    const headerCharPr = isHeaderRow && useHeaderStyle ? CHAR_TABLE_HEAD12 : CHAR_TABLE_BODY
     const tdElements: string[] = []
     for (let c = 0; c < colCnt; c++) {
       if (covered[r][c]) continue
@@ -915,9 +971,13 @@ function irBlocksToSectionXml(
   blocks: IRBlock[],
   theme: ResolvedTheme,
   gongmun: ResolvedGongmun | null,
+  styleReg?: StyleCharPrs,
 ): string {
   const paraXmls: string[] = []
   let isFirst = true
+  // preserve 모드: 직전 계층 부호의 깊이(※ 등 노트가 승계)
+  const preserveBullets = gongmun?.numbering === "preserve"
+  let lastBulletDepth = 0
   const secPrEmptyPara =
     `<hp:p paraPrIDRef="0" styleIDRef="0"><hp:run charPrIDRef="0">${generateSecPr(gongmun)}<hp:t></hp:t></hp:run></hp:p>`
 
@@ -955,9 +1015,24 @@ function irBlocksToSectionXml(
         if (block.text) { xml = generateParagraph(block.text) } else { continue }
         break
       case "paragraph":
-      default:
-        xml = generateParagraph(block.text || "")
+      default: {
+        // block.style(파서가 추출한 문단 단위 폰트크기/굵게)를 기본 charPr로 반영.
+        // fontSize 있으면 동적 charPr(크기+굵게), 없으면 굵게만 CHAR_BOLD, 둘 다 없으면 본문.
+        // 인라인 **가 있으면 그 span이 우선, 없으면 이 기본값이 문단 전체에 적용.
+        const charId = styleReg?.idFor(block.style) ?? (block.style?.bold ? CHAR_BOLD : CHAR_NORMAL)
+        // preserve 모드: 선두 부호(□ ㅇ ○ - …)로 들여쓰기 단계만 부여, 부호 텍스트는 유지.
+        let paraId = PARA_NORMAL
+        if (preserveBullets && block.text) {
+          const bd = bulletDepth(block.text)
+          if (bd) {
+            const depth = bd.isNote ? lastBulletDepth : bd.depth
+            if (!bd.isNote) lastBulletDepth = bd.depth
+            paraId = GONGMUN_LIST_BASE + Math.min(depth, GONGMUN_LIST_LEVELS - 1)
+          }
+        }
+        xml = generateParagraph(block.text || "", paraId, charId)
         break
+      }
     }
 
     if (!xml) continue
